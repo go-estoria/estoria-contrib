@@ -65,7 +65,7 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 			return errHandler
 		}))
 
-		if err := p.Run(t.Context()); !errors.Is(err, errHandler) {
+		if err := runToEnd(t, p); !errors.Is(err, errHandler) {
 			t.Fatalf("want Run to return the handler error, got %v", err)
 		}
 
@@ -92,7 +92,7 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 			return err
 		}))
 
-		err := p.Run(t.Context())
+		err := runToEnd(t, p)
 		if err == nil || errors.Is(err, errNoTransaction) {
 			t.Fatalf("want Run to return the commit error, got %v", err)
 		}
@@ -327,16 +327,31 @@ func TestCheckpointStore_Integration_HandlerPanicRollsBack(t *testing.T) {
 		panic("handler panic")
 	}))
 
-	var recovered any
+	runCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 
-	func() {
-		defer func() { recovered = recover() }()
+	panicked := make(chan any, 1)
 
-		_ = p.Run(t.Context())
+	go func() {
+		defer func() { panicked <- recover() }()
+
+		_ = p.Run(runCtx)
 	}()
 
-	if recovered == nil {
-		t.Fatal("want the handler's panic to propagate out of Run")
+	select {
+	case recovered := <-panicked:
+		if recovered == nil {
+			t.Fatal("want the handler's panic to propagate out of Run")
+		}
+	case <-time.After(waitTimeout):
+		cancel()
+
+		select {
+		case <-panicked:
+		case <-time.After(closeTimeout):
+		}
+
+		t.Fatal("timed out waiting for the handler's panic to propagate out of Run")
 	}
 
 	if n := env.count(t, `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name); n != 0 {

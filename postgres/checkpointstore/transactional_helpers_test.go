@@ -193,18 +193,42 @@ func newTxProcessor(
 }
 
 // run starts the processor in the background. The returned channel receives
-// Run's result exactly once; the cleanup cancellation stops the goroutine.
+// Run's result exactly once. At cleanup the processor is canceled and joined, so
+// the pool is never closed under a running processor.
 func run(t *testing.T, p *processor.Processor) (context.CancelFunc, <-chan error) {
 	t.Helper()
 
 	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-
 	done := make(chan error, 1)
+	finished := make(chan struct{})
 
-	go func() { done <- p.Run(ctx) }()
+	go func() {
+		defer close(finished)
+
+		done <- p.Run(ctx)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+
+		select {
+		case <-finished:
+		case <-time.After(closeTimeout):
+			t.Error("timed out waiting for the processor to stop")
+		}
+	})
 
 	return cancel, done
+}
+
+// runToEnd runs the processor until Run returns on its own and returns its
+// error, failing the test if it keeps running.
+func runToEnd(t *testing.T, p *processor.Processor) error {
+	t.Helper()
+
+	_, done := run(t, p)
+
+	return waitDone(t, done)
 }
 
 func waitDone(t *testing.T, done <-chan error) error {

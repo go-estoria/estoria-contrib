@@ -73,11 +73,25 @@ func TestCheckpointStore_Integration_LifecycleCertifiesAfterCommit(t *testing.T)
 	}
 
 	runCtx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
 
 	runDone := make(chan error, 1)
+	runFinished := make(chan struct{})
 
-	go func() { runDone <- rebuild.Run(runCtx) }()
+	go func() {
+		defer close(runFinished)
+
+		runDone <- rebuild.Run(runCtx)
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+
+		select {
+		case <-runFinished:
+		case <-time.After(closeTimeout):
+			t.Error("timed out waiting for the rebuild to stop")
+		}
+	})
 
 	env.waitBlocked(t, 1)
 
@@ -121,5 +135,5 @@ func TestCheckpointStore_Integration_LifecycleCertifiesAfterCommit(t *testing.T)
 	}
 
 	cancel()
-	<-runDone
+	<-runFinished
 }
