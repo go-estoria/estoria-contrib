@@ -31,10 +31,7 @@ func TestCheckpointStore_AcceptanceTest(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pool, err := createPostgresContainer(t)
-			if err != nil {
-				t.Fatalf("failed to create Postgres container: %v", err)
-			}
+			pool := newDatabase(t).pool
 
 			store, err := pgcheckpointstore.New(pool, tc.opts...)
 			if err != nil {
@@ -72,10 +69,7 @@ func TestCheckpointStore_TransactionalAcceptanceTest(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pool, err := createPostgresContainer(t)
-			if err != nil {
-				t.Fatalf("failed to create Postgres container: %v", err)
-			}
+			pool := newDatabase(t).pool
 
 			store, err := pgcheckpointstore.New(pool, tc.opts...)
 			if err != nil {

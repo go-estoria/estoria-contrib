@@ -19,59 +19,53 @@ import (
 const (
 	waitTimeout = 15 * time.Second
 	shortPoll   = 5 * time.Millisecond
-
-	// holdLockKey is the advisory lock a commit-hold trigger waits on.
-	holdLockKey = 7001
 )
 
 // txEnv is a Postgres database holding the checkpoint table and the tables the
 // transactional tests' handlers write to.
 type txEnv struct {
-	pool  *pgxpool.Pool
-	store *pgcheckpointstore.CheckpointStore
+	pool    *pgxpool.Pool
+	store   *pgcheckpointstore.CheckpointStore
+	holdKey int64
 }
 
-// newTxEnv starts a Postgres container with the checkpoint table and these
-// handler tables:
+// templateSchema holds the statements, separated by ";;", that every test
+// database starts with, besides the default checkpoint table:
 //
 //   - fold_row(projection, position): rows a handler writes, keyed by both.
 //   - unique_row(key): deferred-unique, so a duplicate fails at commit.
 //   - immediate_row(key): immediate-unique, so a duplicate fails at statement.
 //   - held_row(projection, position): fold_row-shaped, with a deferred trigger
-//     that waits on the hold lock when its transaction commits.
+//     that waits on the database's hold key when its transaction commits.
+const templateSchema = `CREATE TABLE fold_row (projection text NOT NULL, position bigint NOT NULL, note text NOT NULL DEFAULT '', PRIMARY KEY (projection, position));;
+CREATE TABLE unique_row (key text NOT NULL, CONSTRAINT unique_row_key UNIQUE (key) DEFERRABLE INITIALLY DEFERRED);;
+CREATE TABLE immediate_row (key text PRIMARY KEY);;
+CREATE TABLE held_row (projection text NOT NULL, position bigint NOT NULL, PRIMARY KEY (projection, position));;
+CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	PERFORM pg_advisory_xact_lock(current_setting('app.hold_key')::bigint);
+	RETURN NULL;
+END $$;;
+CREATE CONSTRAINT TRIGGER held_row_hold AFTER INSERT ON held_row
+	DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()`
+
+// newTxEnv returns a database of its own, with a checkpoint store over it
+// configured by opts.
 func newTxEnv(t *testing.T, opts ...pgcheckpointstore.Option) *txEnv {
 	t.Helper()
 
-	pool, err := createPostgresContainer(t)
-	if err != nil {
-		t.Fatalf("failed to create Postgres container: %v", err)
-	}
+	db := newDatabase(t)
 
-	store, err := pgcheckpointstore.New(pool, opts...)
+	store, err := pgcheckpointstore.New(db.pool, opts...)
 	if err != nil {
 		t.Fatalf("creating checkpoint store: %v", err)
 	}
 
-	for _, stmt := range []string{
-		store.Schema(),
-		`CREATE TABLE fold_row (projection text NOT NULL, position bigint NOT NULL, note text NOT NULL DEFAULT '', PRIMARY KEY (projection, position))`,
-		`CREATE TABLE unique_row (key text NOT NULL, CONSTRAINT unique_row_key UNIQUE (key) DEFERRABLE INITIALLY DEFERRED)`,
-		`CREATE TABLE immediate_row (key text PRIMARY KEY)`,
-		`CREATE TABLE held_row (projection text NOT NULL, position bigint NOT NULL, PRIMARY KEY (projection, position))`,
-		`CREATE FUNCTION hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN
-			PERFORM pg_advisory_xact_lock(7001);
-			RETURN NULL;
-		END $$`,
-		`CREATE CONSTRAINT TRIGGER held_row_hold AFTER INSERT ON held_row
-			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_commit()`,
-	} {
-		if _, err := pool.Exec(t.Context(), stmt); err != nil {
-			t.Fatalf("setting up database: %v", err)
-		}
+	if _, err := db.pool.Exec(t.Context(), store.Schema()); err != nil {
+		t.Fatalf("creating checkpoint table: %v", err)
 	}
 
-	return &txEnv{pool: pool, store: store}
+	return &txEnv{pool: db.pool, store: store, holdKey: db.holdKey}
 }
 
 // holdCommits makes every commit of a transaction that wrote to held_row wait
@@ -84,7 +78,7 @@ func (e *txEnv) holdCommits(t *testing.T) (release func()) {
 		t.Fatalf("acquiring connection to hold commits: %v", err)
 	}
 
-	if _, err := conn.Exec(t.Context(), `SELECT pg_advisory_lock($1)`, holdLockKey); err != nil {
+	if _, err := conn.Exec(t.Context(), `SELECT pg_advisory_lock($1)`, e.holdKey); err != nil {
 		conn.Release()
 		t.Fatalf("taking the hold lock: %v", err)
 	}
@@ -99,7 +93,7 @@ func (e *txEnv) holdCommits(t *testing.T) (release func()) {
 
 		defer conn.Release()
 
-		if _, err := conn.Exec(context.WithoutCancel(t.Context()), `SELECT pg_advisory_unlock($1)`, holdLockKey); err != nil {
+		if _, err := conn.Exec(context.WithoutCancel(t.Context()), `SELECT pg_advisory_unlock($1)`, e.holdKey); err != nil {
 			t.Errorf("releasing the hold lock: %v", err)
 		}
 	}
