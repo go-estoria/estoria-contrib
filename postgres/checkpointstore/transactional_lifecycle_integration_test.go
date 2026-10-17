@@ -104,7 +104,7 @@ func TestCheckpointStore_Integration_LifecycleCertifiesAfterCommit(t *testing.T)
 	}
 
 	if err := rebuild.Promote(t.Context()); err == nil {
-		t.Error("want Promote to be refused while the head commit is held, got nil")
+		t.Errorf("want Promote refused while the head commit is held, got %v", err)
 	}
 
 	if n := env.count(t, `SELECT count(*) FROM held_row WHERE projection = $1`, table); n != 0 {

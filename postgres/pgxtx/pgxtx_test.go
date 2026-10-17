@@ -40,6 +40,14 @@ func TestFromContext_RoundTripsThroughWithTx(t *testing.T) {
 	}
 }
 
+func TestFromContext_ReportsAbsenceForNilTransaction(t *testing.T) {
+	t.Parallel()
+
+	if tx, ok := pgxtx.FromContext(pgxtx.WithTx(t.Context(), nil)); ok || tx != nil {
+		t.Errorf("want no transaction after WithTx with nil, got %v, %t", tx, ok)
+	}
+}
+
 func TestFromContext_ReportsAbsence(t *testing.T) {
 	t.Parallel()
 

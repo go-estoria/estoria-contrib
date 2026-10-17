@@ -148,6 +148,10 @@ func TestCheckpointStore_Integration_RollbackAfterFailedCommit(t *testing.T) {
 			if _, err := env.pool.Exec(t.Context(), `SELECT 1`); err != nil {
 				t.Errorf("want a usable pool after a failed commit, got %v", err)
 			}
+
+			if acquired := env.pool.Stat().AcquiredConns(); acquired != 0 {
+				t.Errorf("want every connection returned to the pool, got %d acquired", acquired)
+			}
 		})
 	}
 }

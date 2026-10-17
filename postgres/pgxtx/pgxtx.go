@@ -16,7 +16,7 @@ type txKey struct{}
 func FromContext(ctx context.Context) (pgx.Tx, bool) {
 	tx, ok := ctx.Value(txKey{}).(pgx.Tx)
 
-	return tx, ok && tx != nil
+	return tx, ok
 }
 
 // An Executor is the pgx surface both *pgxpool.Pool and pgx.Tx satisfy.

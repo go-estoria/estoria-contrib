@@ -3,6 +3,7 @@ package checkpointstore_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -56,13 +57,26 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 
 	env := newTxEnv(t)
 
-	t.Run("a handler error rolls back the row and the checkpoint", func(t *testing.T) {
+	t.Run("a handler error rolls back its window and leaves earlier checkpoints", func(t *testing.T) {
 		id := projection.ID{Name: "rolled_back", Version: 1}
-		events := newEventStore(t, 1)
+		events := newEventStore(t, 2)
+
+		var (
+			handled   int
+			committed int64
+		)
 
 		p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+			handled++
+
 			if err := insertFoldRow(t.Context(), tx, id, event); err != nil {
 				return err
+			}
+
+			if handled == 1 {
+				committed = *event.GlobalPosition
+
+				return nil
 			}
 
 			return errHandler
@@ -72,12 +86,12 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 			t.Fatalf("want Run to return the handler error, got %v", err)
 		}
 
-		if n := env.count(t, `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name); n != 0 {
-			t.Errorf("want no projection rows after rollback, got %d", n)
+		if positions := queryPositions(t, env, id); !slices.Equal(positions, []int64{committed}) {
+			t.Errorf("want only the first event's row %d to persist, got %v", committed, positions)
 		}
 
-		if _, ok := env.checkpointPosition(t, id); ok {
-			t.Error("want no checkpoint after rollback")
+		if position, ok := env.checkpointPosition(t, id); !ok || position != committed {
+			t.Errorf("want the checkpoint to stay at the first event's position %d, got %d (present: %t)", committed, position, ok)
 		}
 	})
 
@@ -273,15 +287,15 @@ func TestCheckpointStore_Integration_ContinueAfterSQLError(t *testing.T) {
 	id := projection.ID{Name: "continue_after_error", Version: 1}
 	events := newEventStore(t, 3)
 
-	var handled int
+	var handled []int64
 
 	p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
-		handled++
+		handled = append(handled, *event.GlobalPosition)
 		if err := insertFoldRow(t.Context(), tx, id, event); err != nil {
 			return err
 		}
 
-		if handled == 2 {
+		if len(handled) == 2 {
 			_, err := tx.Exec(t.Context(), `INSERT INTO immediate_row (key) VALUES ('dup'), ('dup')`)
 
 			return err
@@ -300,13 +314,12 @@ func TestCheckpointStore_Integration_ContinueAfterSQLError(t *testing.T) {
 		t.Fatalf("want Run to stop only on cancellation, got %v", err)
 	}
 
-	if handled != 3 {
-		t.Errorf("want 3 events handled, got %d", handled)
+	if len(handled) != 3 {
+		t.Fatalf("want 3 events handled, got %v", handled)
 	}
 
-	positions := queryPositions(t, env, id)
-	if len(positions) != 2 {
-		t.Errorf("want rows for the two events that succeeded, got positions %v", positions)
+	if positions := queryPositions(t, env, id); !slices.Equal(positions, []int64{handled[0], handled[2]}) {
+		t.Errorf("want rows for the first and third events %d and %d, got positions %v", handled[0], handled[2], positions)
 	}
 
 	if n := env.count(t, `SELECT count(*) FROM immediate_row`); n != 0 {
