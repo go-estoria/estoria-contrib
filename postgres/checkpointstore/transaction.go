@@ -52,14 +52,13 @@ func (t *transaction) Commit(ctx context.Context) error {
 }
 
 // Rollback rolls the transaction back. It returns nil once the transaction has
-// ended for any reason, including when its connection has been closed.
+// ended for any reason.
 func (t *transaction) Rollback(ctx context.Context) error {
-	err := t.tx.Rollback(ctx)
-	if err == nil || errors.Is(err, pgx.ErrTxClosed) || t.tx.Conn().IsClosed() {
-		return nil
+	if err := t.tx.Rollback(ctx); err != nil && !errors.Is(err, pgx.ErrTxClosed) {
+		return err
 	}
 
-	return err
+	return nil
 }
 
 var _ checkpointstore.Transaction = (*transaction)(nil)

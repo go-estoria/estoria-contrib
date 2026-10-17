@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-estoria/estoria"
 	"github.com/go-estoria/estoria-contrib/postgres/pgxtx"
 	"github.com/go-estoria/estoria/eventstore"
 	"github.com/go-estoria/estoria/projection"
@@ -538,76 +537,4 @@ func queryPositions(t *testing.T, env *txEnv, id projection.ID) []int64 {
 	}
 
 	return positions
-}
-
-// captureLogger records the messages logged at error level.
-type captureLogger struct {
-	mu     sync.Mutex
-	errors []string
-}
-
-func (l *captureLogger) Debug(string, ...any) {}
-func (l *captureLogger) Info(string, ...any)  {}
-func (l *captureLogger) Warn(string, ...any)  {}
-
-func (l *captureLogger) Error(msg string, _ ...any) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	l.errors = append(l.errors, msg)
-}
-
-func (l *captureLogger) With(...any) estoria.Logger      { return l }
-func (l *captureLogger) WithGroup(string) estoria.Logger { return l }
-
-func (l *captureLogger) errorMessages() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	return append([]string(nil), l.errors...)
-}
-
-// Canceling the run while a handler statement is in flight makes pgx close the
-// connection, which ends the transaction. Run stops with the context's error,
-// logs no rollback failure, and returns the connection to the pool.
-func TestCheckpointStore_Integration_CanceledStatementEndsCleanly(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
-
-	t.Parallel()
-
-	env := newTxEnv(t)
-	id := projection.ID{Name: "canceled_statement", Version: 1}
-	events := newEventStore(t, 1)
-	log := &captureLogger{}
-
-	p := newTxProcessor(t, events, env, id, projection.EventHandlerFunc(func(ctx context.Context, _ *eventstore.Event) error {
-		tx, ok := pgxtx.FromContext(ctx)
-		if !ok {
-			return errNoTransaction
-		}
-
-		_, err := tx.Exec(ctx, `SELECT pg_sleep(60)`)
-
-		return err
-	}), processor.WithLogger(log))
-
-	cancel, done := run(t, p)
-
-	waitFor(t, func() bool {
-		return env.count(t, `SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND pid <> pg_backend_pid() AND query LIKE 'SELECT pg_sleep(60)%'`) > 0
-	})
-
-	cancel()
-
-	if err := waitDone(t, done); !errors.Is(err, context.Canceled) {
-		t.Errorf("want Run to return the context's error, got %v", err)
-	}
-
-	if messages := log.errorMessages(); len(messages) != 0 {
-		t.Errorf("want no error logged on shutdown, got %q", messages)
-	}
-
-	waitFor(t, func() bool { return env.pool.Stat().AcquiredConns() == 0 })
 }
