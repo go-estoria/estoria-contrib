@@ -1,0 +1,495 @@
+package checkpointstore_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-estoria/estoria-contrib/postgres/pgxtx"
+	"github.com/go-estoria/estoria/eventstore"
+	"github.com/go-estoria/estoria/projection"
+	"github.com/go-estoria/estoria/projection/processor"
+	"github.com/jackc/pgx/v5"
+)
+
+var (
+	errHandler       = errors.New("handler failed")
+	errNoTransaction = errors.New("handler requires a transactional processor")
+)
+
+// txHandler adapts fn to a handler that runs with the window's transaction and
+// fails when there is none.
+func txHandler(fn func(tx pgx.Tx, event *eventstore.Event) error) projection.EventHandler {
+	return projection.EventHandlerFunc(func(ctx context.Context, event *eventstore.Event) error {
+		tx, ok := pgxtx.FromContext(ctx)
+		if !ok {
+			return errNoTransaction
+		}
+
+		return fn(tx, event)
+	})
+}
+
+func insertFoldRow(ctx context.Context, tx pgxtx.Executor, id projection.ID, event *eventstore.Event) error {
+	_, err := tx.Exec(ctx, `INSERT INTO fold_row (projection, position) VALUES ($1, $2)`, id.Name, *event.GlobalPosition)
+
+	return err
+}
+
+// Case 1: a window's projection row and its checkpoint commit together or not
+// at all, and no other connection sees either before the commit.
+func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+
+	t.Parallel()
+
+	env := newTxEnv(t)
+
+	t.Run("a handler error rolls back the row and the checkpoint", func(t *testing.T) {
+		id := projection.ID{Name: "rolled_back", Version: 1}
+		events := newEventStore(t, 1)
+
+		p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+			if err := insertFoldRow(t.Context(), tx, id, event); err != nil {
+				return err
+			}
+
+			return errHandler
+		}))
+
+		if err := p.Run(t.Context()); !errors.Is(err, errHandler) {
+			t.Fatalf("want Run to return the handler error, got %v", err)
+		}
+
+		if n := env.count(t, `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name); n != 0 {
+			t.Errorf("want no projection rows after rollback, got %d", n)
+		}
+
+		if _, ok := env.checkpointPosition(t, id); ok {
+			t.Error("want no checkpoint after rollback")
+		}
+	})
+
+	t.Run("a commit the server refuses persists neither", func(t *testing.T) {
+		id := projection.ID{Name: "refused", Version: 1}
+		events := newEventStore(t, 1)
+
+		p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+			if err := insertFoldRow(t.Context(), tx, id, event); err != nil {
+				return err
+			}
+
+			// The constraint is deferred, so the violation surfaces at Commit,
+			// after the checkpoint save has succeeded in the transaction.
+			_, err := tx.Exec(t.Context(), `INSERT INTO unique_row (key) VALUES ('refused'), ('refused')`)
+
+			return err
+		}))
+
+		if err := p.Run(t.Context()); err == nil {
+			t.Fatal("want Run to return the commit error, got nil")
+		}
+
+		if n := env.count(t, `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name); n != 0 {
+			t.Errorf("want no projection rows after a refused commit, got %d", n)
+		}
+
+		if _, ok := env.checkpointPosition(t, id); ok {
+			t.Error("want no checkpoint after a refused commit")
+		}
+
+		select {
+		case <-p.CaughtUp():
+			t.Error("want CaughtUp to stay open after a refused commit")
+		default:
+		}
+	})
+
+	t.Run("a commit publishes both, and not before it completes", func(t *testing.T) {
+		id := projection.ID{Name: "committed", Version: 1}
+		events := newEventStore(t, 1)
+		release := env.holdCommits(t)
+
+		p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+			_, err := tx.Exec(t.Context(), `INSERT INTO held_row (projection, position) VALUES ($1, $2)`, id.Name, *event.GlobalPosition)
+
+			return err
+		}))
+
+		_, done := run(t, p)
+
+		// The processor is now inside Commit: its handler write and checkpoint
+		// save have both executed in the transaction.
+		env.waitBlocked(t, 1)
+
+		if n := env.count(t, `SELECT count(*) FROM held_row WHERE projection = $1`, id.Name); n != 0 {
+			t.Errorf("want the projection row invisible before commit, got %d", n)
+		}
+
+		if _, ok := env.checkpointPosition(t, id); ok {
+			t.Error("want the checkpoint invisible before commit")
+		}
+
+		select {
+		case <-p.CaughtUp():
+			t.Error("want CaughtUp to stay open while the commit is held")
+		default:
+		}
+
+		release()
+		waitCaughtUp(t, p)
+
+		if n := env.count(t, `SELECT count(*) FROM held_row WHERE projection = $1`, id.Name); n != 1 {
+			t.Errorf("want one projection row after commit, got %d", n)
+		}
+
+		if position, ok := env.checkpointPosition(t, id); !ok || position != p.CaughtUpPosition() {
+			t.Errorf("want the checkpoint at %d after commit, got %d (present: %t)", p.CaughtUpPosition(), position, ok)
+		}
+
+		select {
+		case err := <-done:
+			t.Fatalf("want Run to keep running, got %v", err)
+		default:
+		}
+	})
+}
+
+// Case 2: an event reads, through the transaction, what an earlier event of
+// the same window wrote, across a batch boundary.
+func TestCheckpointStore_Integration_ReadYourWritesAcrossBatches(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+
+	t.Parallel()
+
+	env := newTxEnv(t)
+	id := projection.ID{Name: "read_your_writes", Version: 1}
+	events := newEventStore(t, 2)
+
+	var (
+		mu         sync.Mutex
+		handled    int
+		sawInTx    int
+		sawOnPool  int
+		observeErr error
+	)
+
+	p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+		mu.Lock()
+		defer mu.Unlock()
+
+		handled++
+		if handled == 1 {
+			return insertFoldRow(t.Context(), tx, id, event)
+		}
+
+		if err := tx.QueryRow(t.Context(), `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name).Scan(&sawInTx); err != nil {
+			observeErr = err
+
+			return err
+		}
+
+		if err := env.pool.QueryRow(t.Context(), `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name).Scan(&sawOnPool); err != nil {
+			observeErr = err
+
+			return err
+		}
+
+		return insertFoldRow(t.Context(), tx, id, event)
+	}),
+		processor.WithCheckpointEvery(2),
+		processor.WithBatchSize(1),
+	)
+
+	cancel, done := run(t, p)
+	waitCaughtUp(t, p)
+	cancel()
+	<-done
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	if observeErr != nil {
+		t.Fatalf("observing from the second event: %v", observeErr)
+	}
+
+	if handled != 2 {
+		t.Fatalf("want 2 events handled, got %d", handled)
+	}
+
+	if sawInTx != 1 {
+		t.Errorf("want the second event to read the first event's row through the transaction, saw %d rows", sawInTx)
+	}
+
+	if sawOnPool != 0 {
+		t.Errorf("want the first event's row invisible on the pool mid-window, saw %d rows", sawOnPool)
+	}
+
+	if n := env.count(t, `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name); n != 2 {
+		t.Errorf("want both rows committed, got %d", n)
+	}
+}
+
+// Case 3: after a real SQL error under continue-on-error, the aborted
+// transaction is discarded, the skipped position is checkpointed in a fresh
+// one, and the next event processes normally.
+func TestCheckpointStore_Integration_ContinueAfterSQLError(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+
+	t.Parallel()
+
+	env := newTxEnv(t)
+	id := projection.ID{Name: "continue_after_error", Version: 1}
+	events := newEventStore(t, 3)
+
+	var handled int
+
+	p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+		handled++
+		if err := insertFoldRow(t.Context(), tx, id, event); err != nil {
+			return err
+		}
+
+		if handled == 2 {
+			_, err := tx.Exec(t.Context(), `INSERT INTO immediate_row (key) VALUES ('dup'), ('dup')`)
+
+			return err
+		}
+
+		return nil
+	}),
+		processor.WithContinueOnHandlerError(true),
+	)
+
+	cancel, done := run(t, p)
+	waitCaughtUp(t, p)
+	cancel()
+
+	if err := waitDone(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want Run to stop only on cancellation, got %v", err)
+	}
+
+	if handled != 3 {
+		t.Errorf("want 3 events handled, got %d", handled)
+	}
+
+	positions := queryPositions(t, env, id)
+	if len(positions) != 2 {
+		t.Errorf("want rows for the two events that succeeded, got positions %v", positions)
+	}
+
+	if n := env.count(t, `SELECT count(*) FROM immediate_row`); n != 0 {
+		t.Errorf("want the failed event's writes rolled back, got %d rows", n)
+	}
+
+	if position, ok := env.checkpointPosition(t, id); !ok || position != p.CaughtUpPosition() {
+		t.Errorf("want the checkpoint at %d, got %d (present: %t)", p.CaughtUpPosition(), position, ok)
+	}
+}
+
+// Case 4: a handler panic after a write rolls the window back during
+// unwinding and leaves the connection usable.
+func TestCheckpointStore_Integration_HandlerPanicRollsBack(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+
+	t.Parallel()
+
+	env := newTxEnv(t)
+	id := projection.ID{Name: "panics", Version: 1}
+	events := newEventStore(t, 1)
+
+	p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+		if _, err := tx.Exec(t.Context(), `INSERT INTO immediate_row (key) VALUES ('panic')`); err != nil {
+			return err
+		}
+
+		if err := insertFoldRow(t.Context(), tx, id, event); err != nil {
+			return err
+		}
+
+		panic("handler panic")
+	}))
+
+	var recovered any
+
+	func() {
+		defer func() { recovered = recover() }()
+
+		_ = p.Run(t.Context())
+	}()
+
+	if recovered == nil {
+		t.Fatal("want the handler's panic to propagate out of Run")
+	}
+
+	if n := env.count(t, `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name); n != 0 {
+		t.Errorf("want no projection rows after the panic, got %d", n)
+	}
+
+	if _, ok := env.checkpointPosition(t, id); ok {
+		t.Error("want no checkpoint after the panic")
+	}
+
+	// An orphaned transaction would still hold the unique key and make this
+	// insert wait.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	if _, err := env.pool.Exec(ctx, `INSERT INTO immediate_row (key) VALUES ('panic')`); err != nil {
+		t.Errorf("want the panicked window's row lock released, got %v", err)
+	}
+
+	if acquired := env.pool.Stat().AcquiredConns(); acquired != 0 {
+		t.Errorf("want every connection returned to the pool, got %d acquired", acquired)
+	}
+}
+
+// Case 5: updated_at is stamped when the checkpoint is saved, not when the
+// window's transaction began.
+func TestCheckpointStore_Integration_UpdatedAtTracksSaveTime(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+
+	t.Parallel()
+
+	const windowDuration = 600 * time.Millisecond
+
+	env := newTxEnv(t)
+	id := projection.ID{Name: "slow_window", Version: 1}
+	events := newEventStore(t, 1)
+
+	var began time.Time
+
+	// A cadence above the event count makes the head's commit the window's only
+	// save, and the long poll interval keeps an idle touch from overwriting it.
+	p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+		if err := tx.QueryRow(t.Context(), `SELECT now()`).Scan(&began); err != nil {
+			return err
+		}
+
+		time.Sleep(windowDuration)
+
+		return insertFoldRow(t.Context(), tx, id, event)
+	}),
+		processor.WithCheckpointEvery(2),
+		processor.WithPollInterval(time.Hour),
+	)
+
+	cancel, done := run(t, p)
+	waitCaughtUp(t, p)
+	cancel()
+	<-done
+
+	checkpoint, err := env.store.Load(t.Context(), id)
+	if err != nil {
+		t.Fatalf("loading checkpoint: %v", err)
+	}
+
+	var now time.Time
+	if err := env.pool.QueryRow(t.Context(), `SELECT clock_timestamp()`).Scan(&now); err != nil {
+		t.Fatalf("reading the database clock: %v", err)
+	}
+
+	if saved := checkpoint.UpdatedAt.Sub(began); saved < windowDuration-100*time.Millisecond {
+		t.Errorf("want updated_at near the save, at least %s after Begin, got %s after", windowDuration, saved)
+	}
+
+	if checkpoint.UpdatedAt.After(now) {
+		t.Errorf("want updated_at no later than %s, got %s", now, checkpoint.UpdatedAt)
+	}
+}
+
+// Case 6: two processors over one projection ID are not fenced. The second
+// waits for the first's row lock, commits after it, and moves the checkpoint
+// backward.
+func TestCheckpointStore_Integration_ConcurrentProcessorsAreNotFenced(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test")
+	}
+
+	t.Parallel()
+
+	env := newTxEnv(t)
+	id := projection.ID{Name: "contended", Version: 1}
+	release := env.holdCommits(t)
+
+	// A cadence above the event count leaves the window open at the head, so
+	// the head's commit is the first processor's only save.
+	first := newTxProcessor(t, newEventStore(t, 3), env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
+		_, err := tx.Exec(t.Context(), `INSERT INTO held_row (projection, position) VALUES ($1, $2)`, id.Name, *event.GlobalPosition)
+
+		return err
+	}),
+		processor.WithCheckpointEvery(4),
+		processor.WithPollInterval(time.Hour),
+	)
+
+	second := newTxProcessor(t, newEventStore(t, 1), env, id, txHandler(func(pgx.Tx, *eventstore.Event) error {
+		return nil
+	}))
+
+	_, firstDone := run(t, first)
+
+	// The first processor's transaction holds the checkpoint row, with its
+	// commit held open.
+	env.waitBlocked(t, 1)
+
+	_, secondDone := run(t, second)
+
+	// The second processor's window is blocked behind the first's row lock.
+	env.waitBlocked(t, 2)
+
+	select {
+	case <-second.CaughtUp():
+		t.Fatal("want the second processor held behind the first's row lock")
+	default:
+	}
+
+	release()
+	waitCaughtUp(t, first)
+	waitCaughtUp(t, second)
+
+	if first.CaughtUpPosition() <= second.CaughtUpPosition() {
+		t.Fatalf("want the first processor ahead of the second, got %d and %d", first.CaughtUpPosition(), second.CaughtUpPosition())
+	}
+
+	position, ok := env.checkpointPosition(t, id)
+	if !ok || position != second.CaughtUpPosition() {
+		t.Errorf("want the later commit to move the checkpoint back to %d, got %d (present: %t)", second.CaughtUpPosition(), position, ok)
+	}
+
+	for name, done := range map[string]<-chan error{"first": firstDone, "second": secondDone} {
+		select {
+		case err := <-done:
+			t.Errorf("want the %s processor to keep running, got %v", name, err)
+		default:
+		}
+	}
+}
+
+func queryPositions(t *testing.T, env *txEnv, id projection.ID) []int64 {
+	t.Helper()
+
+	rows, err := env.pool.Query(t.Context(), `SELECT position FROM fold_row WHERE projection = $1 ORDER BY position`, id.Name)
+	if err != nil {
+		t.Fatalf("querying projection rows: %v", err)
+	}
+
+	positions, err := pgx.CollectRows(rows, pgx.RowTo[int64])
+	if err != nil {
+		t.Fatalf("collecting projection rows: %v", err)
+	}
+
+	return positions
+}
