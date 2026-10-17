@@ -41,7 +41,7 @@ Third party implementatons for [Estoria](https://github.com/go-estoria/estoria) 
 | Name | Description |
 |------|-------------|
 | [MongoDB](./mongodb/checkpointstore) | Checkpoints are documents in a single collection, one per projection. |
-| [Postgres](./postgres/checkpointstore) | Checkpoints use a single table, one row per projection. |
+| [Postgres](./postgres/checkpointstore) | Checkpoints use a single table, one row per projection. Supports transactional checkpoints; handlers find the window's transaction with [pgxtx](./postgres/pgxtx). |
 | [SQLite](./sqlite/checkpointstore) | Checkpoints use a single table, one row per projection. |
 
 ## Snapshot Stores
