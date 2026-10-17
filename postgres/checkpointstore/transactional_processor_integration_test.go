@@ -12,6 +12,7 @@ import (
 	"github.com/go-estoria/estoria/projection"
 	"github.com/go-estoria/estoria/projection/processor"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 var (
@@ -90,8 +91,14 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 			return err
 		}))
 
-		if err := p.Run(t.Context()); err == nil {
-			t.Fatal("want Run to return the commit error, got nil")
+		err := p.Run(t.Context())
+		if err == nil || errors.Is(err, errNoTransaction) {
+			t.Fatalf("want Run to return the commit error, got %v", err)
+		}
+
+		var pgErr *pgconn.PgError
+		if !errors.As(err, &pgErr) || pgErr.Code != "23505" {
+			t.Errorf("want a unique violation from the commit, got %v", err)
 		}
 
 		if n := env.count(t, `SELECT count(*) FROM fold_row WHERE projection = $1`, id.Name); n != 0 {
