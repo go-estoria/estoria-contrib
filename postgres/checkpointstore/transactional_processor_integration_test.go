@@ -246,7 +246,10 @@ func TestCheckpointStore_Integration_ReadYourWritesAcrossBatches(t *testing.T) {
 	cancel, done := run(t, p)
 	waitCaughtUp(t, p)
 	cancel()
-	<-done
+
+	if err := waitDone(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want Run to return the context's error on cancellation, got %v", err)
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -438,7 +441,10 @@ func TestCheckpointStore_Integration_UpdatedAtTracksSaveTime(t *testing.T) {
 	cancel, done := run(t, p)
 	waitCaughtUp(t, p)
 	cancel()
-	<-done
+
+	if err := waitDone(t, done); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want Run to return the context's error on cancellation, got %v", err)
+	}
 
 	checkpoint, err := env.store.Load(t.Context(), id)
 	if err != nil {

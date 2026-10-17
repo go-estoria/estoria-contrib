@@ -2,6 +2,7 @@ package checkpointstore_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -135,5 +136,8 @@ func TestCheckpointStore_Integration_LifecycleCertifiesAfterCommit(t *testing.T)
 	}
 
 	cancel()
-	<-runFinished
+
+	if err := waitDone(t, runDone); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want Run to return the context's error on cancellation, got %v", err)
+	}
 }
