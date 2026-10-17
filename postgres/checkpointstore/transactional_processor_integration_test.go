@@ -40,7 +40,10 @@ func insertFoldRow(ctx context.Context, tx pgxtx.Executor, id projection.ID, eve
 }
 
 // Case 1: a window's projection row and its checkpoint commit together or not
-// at all, and no other connection sees either before the commit.
+// at all, and no other connection sees either before the commit. A deferred
+// unique constraint makes the server refuse the commit after the checkpoint
+// save has succeeded, and a deferred trigger holds the commit open with both
+// the handler's write and the checkpoint save executed.
 func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -84,8 +87,6 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 				return err
 			}
 
-			// The constraint is deferred, so the violation surfaces at Commit,
-			// after the checkpoint save has succeeded in the transaction.
 			_, err := tx.Exec(t.Context(), `INSERT INTO unique_row (key) VALUES ('refused'), ('refused')`)
 
 			return err
@@ -129,8 +130,6 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 
 		_, done := run(t, p)
 
-		// The processor is now inside Commit: its handler write and checkpoint
-		// save have both executed in the transaction.
 		env.waitBlocked(t, 1)
 
 		if n := env.count(t, `SELECT count(*) FROM held_row WHERE projection = $1`, id.Name); n != 0 {
@@ -303,7 +302,8 @@ func TestCheckpointStore_Integration_ContinueAfterSQLError(t *testing.T) {
 }
 
 // Case 4: a handler panic after a write rolls the window back during
-// unwinding and leaves the connection usable.
+// unwinding and leaves the connection usable: an orphaned transaction would
+// still hold the unique key and make a later insert of it wait.
 func TestCheckpointStore_Integration_HandlerPanicRollsBack(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -347,8 +347,6 @@ func TestCheckpointStore_Integration_HandlerPanicRollsBack(t *testing.T) {
 		t.Error("want no checkpoint after the panic")
 	}
 
-	// An orphaned transaction would still hold the unique key and make this
-	// insert wait.
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 
@@ -362,7 +360,9 @@ func TestCheckpointStore_Integration_HandlerPanicRollsBack(t *testing.T) {
 }
 
 // Case 5: updated_at is stamped when the checkpoint is saved, not when the
-// window's transaction began.
+// window's transaction began. A cadence above the event count makes the head's
+// commit the window's only save, and the long poll interval keeps an idle
+// touch from overwriting it.
 func TestCheckpointStore_Integration_UpdatedAtTracksSaveTime(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -378,8 +378,6 @@ func TestCheckpointStore_Integration_UpdatedAtTracksSaveTime(t *testing.T) {
 
 	var began time.Time
 
-	// A cadence above the event count makes the head's commit the window's only
-	// save, and the long poll interval keeps an idle touch from overwriting it.
 	p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
 		if err := tx.QueryRow(t.Context(), `SELECT now()`).Scan(&began); err != nil {
 			return err
@@ -419,7 +417,8 @@ func TestCheckpointStore_Integration_UpdatedAtTracksSaveTime(t *testing.T) {
 
 // Case 6: two processors over one projection ID are not fenced. The second
 // waits for the first's row lock, commits after it, and moves the checkpoint
-// backward.
+// backward. The first runs at a cadence above its event count, so the head's
+// commit is its only save and holds the checkpoint row while the commit is held.
 func TestCheckpointStore_Integration_ConcurrentProcessorsAreNotFenced(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -431,8 +430,6 @@ func TestCheckpointStore_Integration_ConcurrentProcessorsAreNotFenced(t *testing
 	id := projection.ID{Name: "contended", Version: 1}
 	release := env.holdCommits(t)
 
-	// A cadence above the event count leaves the window open at the head, so
-	// the head's commit is the first processor's only save.
 	first := newTxProcessor(t, newEventStore(t, 3), env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
 		_, err := tx.Exec(t.Context(), `INSERT INTO held_row (projection, position) VALUES ($1, $2)`, id.Name, *event.GlobalPosition)
 
@@ -448,13 +445,10 @@ func TestCheckpointStore_Integration_ConcurrentProcessorsAreNotFenced(t *testing
 
 	_, firstDone := run(t, first)
 
-	// The first processor's transaction holds the checkpoint row, with its
-	// commit held open.
 	env.waitBlocked(t, 1)
 
 	_, secondDone := run(t, second)
 
-	// The second processor's window is blocked behind the first's row lock.
 	env.waitBlocked(t, 2)
 
 	select {

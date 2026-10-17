@@ -21,7 +21,8 @@ func txExecHandler(fn func(tx pgxtx.Executor, event *eventstore.Event) error) pr
 
 // Case 7: a lifecycle rebuild over transactional checkpoints and a Postgres
 // read model is not certified while the head window's commit is held, and is
-// certified and promotable once the commit completes.
+// certified and promotable once the commit completes. A cadence above the
+// stream length keeps the whole replay in one window, which the head commits.
 func TestCheckpointStore_Integration_LifecycleCertifiesAfterCommit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -53,8 +54,6 @@ func TestCheckpointStore_Integration_LifecycleCertifiesAfterCommit(t *testing.T)
 		},
 		LifecycleEvents: events,
 	},
-		// A cadence above the stream length keeps the whole replay in one window,
-		// which the head commits.
 		lifecycle.WithProcessorOptions(
 			processor.WithPollInterval(2*time.Millisecond),
 			processor.WithTransactionalCheckpoints(),
@@ -80,8 +79,6 @@ func TestCheckpointStore_Integration_LifecycleCertifiesAfterCommit(t *testing.T)
 
 	go func() { runDone <- rebuild.Run(runCtx) }()
 
-	// The processor has replayed to the head and is inside the commit of its
-	// window.
 	env.waitBlocked(t, 1)
 
 	for range 30 {

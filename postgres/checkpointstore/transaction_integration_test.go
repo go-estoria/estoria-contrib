@@ -70,7 +70,9 @@ func TestCheckpointStore_Integration_BeginHonorsContext(t *testing.T) {
 }
 
 // A commit the server refuses ends the transaction, and Rollback must still
-// report success: the processor defers it unconditionally.
+// report success: the processor defers it unconditionally. A transaction that
+// cannot commit may also refuse the checkpoint save; the commit must fail
+// either way.
 func TestCheckpointStore_Integration_RollbackAfterFailedCommit(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
@@ -125,8 +127,6 @@ func TestCheckpointStore_Integration_RollbackAfterFailedCommit(t *testing.T) {
 
 			tc.fail(t, pgTx)
 
-			// The checkpoint save may itself be refused once the transaction
-			// has aborted; the commit must fail either way.
 			_ = tx.Save(t.Context(), id, 5)
 
 			if err := tx.Commit(t.Context()); err == nil {
@@ -181,7 +181,10 @@ func TestCheckpointStore_Integration_WithTxOptions(t *testing.T) {
 
 			t.Cleanup(func() { _ = tx.Rollback(context.WithoutCancel(t.Context())) })
 
-			pgTx, _ := pgxtx.FromContext(tx.Context())
+			pgTx, ok := pgxtx.FromContext(tx.Context())
+			if !ok {
+				t.Fatal("want the pgx transaction on the transaction's context, got none")
+			}
 
 			var got string
 			if err := pgTx.QueryRow(t.Context(), `SHOW transaction_isolation`).Scan(&got); err != nil {
