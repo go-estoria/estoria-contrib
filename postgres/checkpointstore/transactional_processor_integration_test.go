@@ -3,7 +3,9 @@ package checkpointstore_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,19 +84,33 @@ func TestCheckpointStore_Integration_WindowAtomicity(t *testing.T) {
 		id := projection.ID{Name: "refused", Version: 1}
 		events := newEventStore(t, 1)
 
+		var handled atomic.Bool
+
 		p := newTxProcessor(t, events, env, id, txHandler(func(tx pgx.Tx, event *eventstore.Event) error {
 			if err := insertFoldRow(t.Context(), tx, id, event); err != nil {
 				return err
 			}
 
-			_, err := tx.Exec(t.Context(), `INSERT INTO unique_row (key) VALUES ('refused'), ('refused')`)
+			if _, err := tx.Exec(t.Context(), `INSERT INTO unique_row (key) VALUES ('refused'), ('refused')`); err != nil {
+				return err
+			}
 
-			return err
+			handled.Store(true)
+
+			return nil
 		}))
 
 		err := runToEnd(t, p)
 		if err == nil || errors.Is(err, errNoTransaction) {
 			t.Fatalf("want Run to return the commit error, got %v", err)
+		}
+
+		if !handled.Load() {
+			t.Error("want the handler to have returned nil for the event, so the failure is the commit's")
+		}
+
+		if !strings.Contains(err.Error(), "committing checkpoint") {
+			t.Errorf("want the error wrapped as a commit failure, got %v", err)
 		}
 
 		var pgErr *pgconn.PgError
