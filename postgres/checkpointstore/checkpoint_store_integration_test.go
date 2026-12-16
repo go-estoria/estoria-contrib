@@ -17,10 +17,7 @@ func TestCheckpointStore_Integration_BoundaryValues(t *testing.T) {
 
 	t.Parallel()
 
-	pool, err := createPostgresContainer(t)
-	if err != nil {
-		t.Fatalf("failed to create Postgres container: %v", err)
-	}
+	pool := newDatabase(t).pool
 
 	store, err := pgcheckpointstore.New(pool)
 	if err != nil {

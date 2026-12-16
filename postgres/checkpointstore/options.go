@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+
+	"github.com/jackc/pgx/v5"
 )
 
 var tableNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
@@ -23,6 +25,17 @@ func WithTableName(name string) Option {
 		}
 
 		s.tableName = name
+		return nil
+	}
+}
+
+// WithTxOptions sets the options of the transactions opened by Begin. The
+// default is pgx.TxOptions{}, which is READ COMMITTED. A read-only AccessMode is
+// accepted and fails at the first Save.
+func WithTxOptions(opts pgx.TxOptions) Option {
+	return func(s *CheckpointStore) error {
+		s.txOpts = opts
+
 		return nil
 	}
 }

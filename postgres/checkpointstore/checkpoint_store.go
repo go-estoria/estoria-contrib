@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/go-estoria/estoria-contrib/postgres/pgxtx"
 	"github.com/go-estoria/estoria/projection"
 	"github.com/go-estoria/estoria/projection/checkpointstore"
 	"github.com/jackc/pgx/v5"
@@ -17,9 +18,13 @@ import (
 type CheckpointStore struct {
 	pool      *pgxpool.Pool
 	tableName string
+	txOpts    pgx.TxOptions
 }
 
-var _ checkpointstore.Store = (*CheckpointStore)(nil)
+var (
+	_ checkpointstore.Store              = (*CheckpointStore)(nil)
+	_ checkpointstore.TransactionalStore = (*CheckpointStore)(nil)
+)
 
 // New creates a new checkpoint store using the provided pgx connection pool.
 func New(pool *pgxpool.Pool, opts ...Option) (*CheckpointStore, error) {
@@ -78,15 +83,21 @@ func (s *CheckpointStore) Load(ctx context.Context, id projection.ID) (checkpoin
 // Save records position as the projection's checkpoint, assigning updated_at
 // from the database clock even when the position is unchanged.
 func (s *CheckpointStore) Save(ctx context.Context, id projection.ID, position int64) error {
+	return s.upsert(ctx, s.pool, id, position)
+}
+
+// upsert saves the checkpoint on db, which is the pool or one of its
+// transactions.
+func (s *CheckpointStore) upsert(ctx context.Context, db pgxtx.Executor, id projection.ID, position int64) error {
 	query := fmt.Sprintf(
 		`INSERT INTO %s (projection_name, projection_version, position, updated_at)
-		VALUES ($1, $2, $3, now())
+		VALUES ($1, $2, $3, clock_timestamp())
 		ON CONFLICT (projection_name, projection_version)
-		DO UPDATE SET position = EXCLUDED.position, updated_at = now()`,
+		DO UPDATE SET position = EXCLUDED.position, updated_at = clock_timestamp()`,
 		pgx.Identifier{s.tableName}.Sanitize(),
 	)
 
-	if _, err := s.pool.Exec(ctx, query, id.Name, id.Version, position); err != nil {
+	if _, err := db.Exec(ctx, query, id.Name, id.Version, position); err != nil {
 		return fmt.Errorf("upserting checkpoint: %w", err)
 	}
 
